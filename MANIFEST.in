@@ -1,0 +1,4 @@
+include LICENSE THIRD_PARTY_NOTICES.md build.bat
+recursive-include native *.c
+recursive-include tests *.py
+include media/logo.png media/logo.svg media/make_logo.py

@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/logo.png" />
-  <img alt="vwin" src="media/logo.png" width="96" height="96" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/yuvalino/vwin/main/media/logo.png" />
+  <img alt="vwin" src="https://raw.githubusercontent.com/yuvalino/vwin/main/media/logo.png" width="96" height="96" />
 </picture>
 
 # vwin
@@ -39,6 +39,10 @@ with the program's own window. Its attempts to take the real focus, the foregrou
 mouse capture succeed only virtually.
 
 ## Getting Started
+
+```
+pip install vwin
+```
 
 ```python
 import vwin
