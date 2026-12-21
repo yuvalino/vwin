@@ -22,8 +22,7 @@
  * so no trampolines and no disassembler are needed.
  *
  * The set of functions and window messages covered, and several edge cases
- * (marked "ProtoInput:" below), follow ProtoInput by Ilyaki, MIT licence.
- * See THIRD_PARTY_NOTICES.md.
+ * (marked "ProtoInput:" below), follow ProtoInput by Ilyaki.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

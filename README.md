@@ -175,12 +175,6 @@ pixels in blt, flip and multisampled swap chains, across a resize and through `c
 | Windows 10 / 11, 64-bit programs, 64-bit Python | yes |
 | 32-bit programs | no |
 
-## Third-party software
-
-The list of functions and window messages covered, and several edge cases, follow
-[ProtoInput](https://github.com/Ilyaki/ProtoInput) by Ilyaki (MIT). No ProtoInput source
-is included. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
 ## License
 
 MIT - see [LICENSE](LICENSE).
