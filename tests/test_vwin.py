@@ -109,3 +109,80 @@ def test_focus_is_virtual(tmp_path):
 def test_grabber_refuses_to_run_unshimmed(tmp_path):
     done = subprocess.run([str(GRABBER), str(tmp_path / "r"), "100", "7"], timeout=10)
     assert done.returncode == 3 and not (tmp_path / "r").exists()
+
+
+# ---- frames ------------------------------------------------------------------------------
+
+PRESENTER = Path(__file__).parent / "bin" / "presenter.exe"
+needs_presenter = pytest.mark.skipif(not (PRESENTER.is_file() and vwin.dll_path().is_file()),
+                                     reason="run build.bat first")
+COLOUR = (40, 150, 220)
+
+
+def present(mode, flags=vwin.FRAMES, ms=6000):
+    return vwin.launch(PRESENTER, [ms, mode, *COLOUR], allow=["presenter.exe"], flags=flags)
+
+
+def pixels(frame):
+    rgb = frame.rgb()
+    assert len(rgb) == frame.width * frame.height * 3
+    return {tuple(rgb[i:i + 3]) for i in range(0, len(rgb), 3 * 97)}
+
+
+@needs_presenter
+@pytest.mark.parametrize("mode", [0, 1, 2], ids=["blt", "flip", "msaa"])
+def test_frames_of_a_hidden_window(mode):
+    """The presenter's window is never shown, so nothing could capture it from the screen."""
+    with present(mode) as proc:
+        f = proc.session.frame(timeout=10, alive=lambda: proc.poll() is None)
+        assert (f.width, f.height) == (256, 192) and f.format == 87
+        assert pixels(f) == {COLOUR}
+        later = proc.session.frame(timeout=10)
+        assert later.number > f.number
+        st = proc.stats()
+        assert st["frames"]["hooked"] and st["frame_captures"] >= 2 and st["frame_presents"] >= st["frame_captures"]
+
+
+@needs_presenter
+def test_frames_follow_a_resize():
+    with present(3, ms=3000) as proc:
+        first = proc.session.frame(timeout=10)
+        assert (first.width, first.height) == (256, 192)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            f = proc.session.frame(timeout=10)
+            if f.width == 320:
+                break
+        assert (f.width, f.height) == (320, 200) and pixels(f) == {COLOUR}
+
+
+@needs_presenter
+def test_connect_reads_frames_of_a_running_program():
+    with present(0) as proc:
+        proc.session.frame(timeout=10)
+        with vwin.connect(proc.pid) as other:
+            assert other.flags & vwin.FRAMES
+            assert pixels(other.frame(timeout=10)) == {COLOUR}
+        assert proc.poll() is None                       # closing the other session left it alone
+
+
+@needs_presenter
+def test_frame_needs_the_flag_and_a_live_program():
+    with present(0, flags=vwin.KEEP_ACTIVE) as proc:
+        with pytest.raises(vwin.VwinError, match="without vwin.FRAMES"):
+            proc.session.frame(timeout=2)
+    with present(0, ms=300) as proc:
+        proc.wait(10)
+        with pytest.raises(vwin.VwinError, match="ended|no frame"):
+            proc.session.frame(timeout=3, alive=lambda: proc.poll() is None)
+    with pytest.raises(vwin.VwinError, match="not running under vwin"):
+        vwin.connect(4)
+
+
+def test_rgb_conversion():
+    bgra = bytes([1, 2, 3, 255, 4, 5, 6, 255, 0, 0])               # one row of two pixels, padded
+    f = vwin.Frame(2, 1, 10, 87, bgra, 0)
+    assert f.rgb() == bytes([3, 2, 1, 6, 5, 4])
+    assert vwin.Frame(2, 1, 8, 28, bgra[:8], 0).rgb() == bytes([1, 2, 3, 4, 5, 6])
+    with pytest.raises(vwin.VwinError, match="format 10"):
+        vwin.Frame(1, 1, 8, 10, bytes(8), 0).rgb()

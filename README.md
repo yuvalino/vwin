@@ -38,6 +38,10 @@ never hear otherwise, including "active but minimized".
 with the program's own window. Its attempts to take the real focus, the foreground or the
 mouse capture succeed only virtually.
 
+**Its frames, without the screen.** Every frame a Direct3D 11 program presents can be
+copied out before it reaches the screen, so you can read its pictures while its window is
+hidden, covered or off-screen, and while the display is off.
+
 ## Getting Started
 
 ```
@@ -64,8 +68,22 @@ Pick what to virtualise with `flags`:
 | `vwin.POINTER` | move, confine, hide or restyle the real pointer |
 | `vwin.KEEP_ACTIVE` | find out that its window stopped being active |
 | `vwin.FOCUS` | see who really has the focus, or take the focus, foreground or mouse capture |
+| `vwin.FRAMES` | (not a restriction) have its presented frames read with `session.frame()` |
 
-`vwin.DEFAULT` is all three.
+`vwin.DEFAULT` is the first three.
+
+### Frames
+
+```python
+with vwin.launch(exe, args, allow=["MyViewer.exe"], flags=vwin.DEFAULT | vwin.FRAMES) as proc:
+    f = proc.session.frame()          # the next frame it presents, drawn after this call
+    f.width, f.height, f.format       # DXGI format: 87 BGRA, 28 RGBA, ...
+    f.rgb()                           # tightly packed 8-bit RGB bytes
+```
+
+A frame is copied only when one is asked for, so a program nobody reads from pays nothing.
+`vwin.connect(pid)` opens the session of a program another process started under vwin, to
+read its frames and counters.
 
 `stats()` returns the counters the program has run up so far:
 
@@ -87,14 +105,26 @@ subclasses the program's top-level windows. Every replaced function is self-cont
 original is never called), so there are no trampolines and no disassembler. Counters live
 in shared memory, which is what `stats()` reads.
 
+With `vwin.FRAMES`, a worker thread in the process makes a throwaway Direct3D 11 swap chain
+for a hidden window and replaces the `Present` and `Present1` slots of the swap chain's
+function table, which every swap chain of that type shares, then `launch` resumes the
+program. When a frame has been asked for, the hooked `Present` copies the back buffer
+through a staging texture into shared memory, then calls the original. The copy happens
+before Windows decides whether the frame reaches the screen, so the display does not
+matter, and overlays drawn later in `Present` are not in it.
+
 Nothing on disk is changed and nothing outlives the process.
 
 ## What's inside
 
 - **`native/vwin.c`** - the DLL: about 400 lines of C, no dependencies.
-- **`src/vwin/`** - the Python launcher (`launch`, `attach`, `stats`), pure `ctypes`.
+- **`native/frames.c`** - the frame copy (`vwin.FRAMES`), about 300 lines of C.
+- **`src/vwin/`** - the Python launcher (`launch`, `attach`, `connect`, `stats`, `frame`),
+  pure `ctypes`.
 - **`native/grabber.c`** - a stand-in "badly behaved game" for the tests. It hammers the
   pointer and focus calls, and refuses to start unless vwin is loaded.
+- **`native/presenter.c`** - a stand-in Direct3D 11 program for the frame tests: a hidden
+  window cleared to a known colour.
 
 ## Safety
 
@@ -109,7 +139,10 @@ Nothing on disk is changed and nothing outlives the process.
 - A window that Windows itself brings to the front when it is first shown. Open it without
   activation (`show=4`, the default) or keep it off-screen.
 - The pointer position stored inside window messages.
-- Drawing while the display is asleep: a program that stops rendering then still does.
+- Frames of programs that draw with Direct3D 9 or 12, OpenGL or Vulkan: only Direct3D 11
+  swap chains are copied, and only frames in 8-bit RGBA or BGRA convert with `rgb()`.
+- A swap chain of a different type from the one vwin makes for itself. (The swap chain
+  factory is deliberately not hooked: doing so changed how one viewer behaved.)
 
 ## Building from source
 
@@ -119,7 +152,7 @@ You need Visual Studio 2019 or 2022 with the C++ workload.
 build.bat
 ```
 
-This writes `src/vwin/bin/vwin64.dll` and `tests/bin/grabber.exe`.
+This writes `src/vwin/bin/vwin64.dll`, `tests/bin/grabber.exe` and `tests/bin/presenter.exe`.
 
 ### Tests
 
@@ -131,6 +164,9 @@ pytest
 The tests start `grabber.exe` inside vwin and check that every pointer and focus call was
 counted as blocked, that the program read back what it set, and that the real pointer
 confinement and the real foreground window never changed.
+
+The frame tests start `presenter.exe`, whose window is never shown, and check the copied
+pixels in blt, flip and multisampled swap chains, across a resize and through `connect()`.
 
 ## Platforms
 

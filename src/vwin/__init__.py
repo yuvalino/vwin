@@ -10,6 +10,9 @@ nothing on disk is changed and nothing outlives the program.
     proc.stats()      # what was blocked so far
     proc.wait()
 
+With ``flags=vwin.DEFAULT | vwin.FRAMES`` the frames a Direct3D 11 program presents
+can be read too, also while the display is off: ``proc.session.frame()``.
+
 ``allow`` is required: vwin refuses any program whose file name is not listed.
 Never point it at a program protected by anti-cheat software.
 """
@@ -19,20 +22,27 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 from ctypes import wintypes as wt
 from pathlib import Path
 
-__all__ = ["POINTER", "KEEP_ACTIVE", "FOCUS", "DEFAULT", "VwinError", "Session", "Process",
-           "attach", "launch", "dll_path"]
-__version__ = "0.1.0"
+__all__ = ["POINTER", "KEEP_ACTIVE", "FOCUS", "FRAMES", "DEFAULT", "VwinError", "Session", "Process",
+           "Frame", "attach", "connect", "launch", "dll_path"]
+__version__ = "0.2.0"
 
 POINTER = 0x1       #: the program cannot move, confine or hide the real pointer
 KEEP_ACTIVE = 0x2   #: its windows are told they are active and never told otherwise
 FOCUS = 0x4         #: focus questions are answered with its own window; it cannot take the real focus
+FRAMES = 0x8        #: the frames it presents through DXGI can be read with :meth:`Session.frame`
 DEFAULT = POINTER | KEEP_ACTIVE | FOCUS
 
 _MAGIC = 0x4E495756
-_VERSION = 2
+_VERSION = 3
+_FR_READY, _FR_HOOKED, _FR_SEEN = 0x1, 0x2, 0x4
+
+#: DXGI formats :meth:`Frame.rgb` understands: 8-bit RGBA and BGRA (UNORM, sRGB, typeless)
+_RGBA = {27, 28, 29}
+_BGRA = {87, 88, 90, 91, 92, 93}
 
 
 class VwinError(RuntimeError):
@@ -54,12 +64,48 @@ class _State(ctypes.Structure):
         ("clip_l", ctypes.c_int32), ("clip_t", ctypes.c_int32),
         ("clip_r", ctypes.c_int32), ("clip_b", ctypes.c_int32),
         ("main_hwnd", ctypes.c_uint64),
+        ("frames_state", ctypes.c_uint32), ("frames_error", ctypes.c_uint32),
+        ("frame_request", ctypes.c_int32), ("frame_served", ctypes.c_int32), ("frame_seq", ctypes.c_int32),
+        ("frame_gen", ctypes.c_uint32), ("frame_capacity", ctypes.c_uint32),
+        ("frame_width", ctypes.c_uint32), ("frame_height", ctypes.c_uint32),
+        ("frame_stride", ctypes.c_uint32), ("frame_format", ctypes.c_uint32),
+        ("frame_capture_error", ctypes.c_uint32), ("frame_capture_us", ctypes.c_uint32),
+        ("frame_captures", ctypes.c_uint32), ("frame_presents", ctypes.c_uint32),
+        ("frame_swap_chains", ctypes.c_uint32),
+        ("frame_number", ctypes.c_uint64),
     ]
+
+
+class Frame:
+    """One frame the program presented: ``data`` holds ``height`` rows of ``stride`` bytes, top
+    row first, in the DXGI format ``format`` (87/91: BGRA, 28/29: RGBA, as the program drew it)."""
+
+    __slots__ = ("width", "height", "stride", "format", "data", "number")
+
+    def __init__(self, width, height, stride, format, data, number):
+        self.width, self.height, self.stride, self.format = width, height, stride, format
+        self.data, self.number = data, number
+
+    def rgb(self) -> bytes:
+        """The pixels as tightly packed 8-bit RGB rows."""
+        w, h = self.width, self.height
+        if self.format not in _RGBA | _BGRA:
+            raise VwinError(f"frames in DXGI format {self.format} cannot be converted to RGB")
+        rows = self.data if self.stride == w * 4 else b"".join(
+            self.data[y * self.stride:y * self.stride + w * 4] for y in range(h))
+        out = bytearray(w * h * 3)
+        r, b = (0, 2) if self.format in _RGBA else (2, 0)
+        out[0::3], out[1::3], out[2::3] = rows[r::4], rows[1::4], rows[b::4]
+        return bytes(out)
+
+    def __repr__(self):
+        return f"Frame({self.width}x{self.height}, format {self.format}, number {self.number})"
 
 
 _COUNTERS = ("hooks_installed", "hooks_failed", "set_pos_blocked", "clip_blocked",
              "get_pos_faked", "show_cursor_blocked", "deactivations_swallowed",
-             "activations_sent", "windows_adopted", "focus_faked", "focus_blocked")
+             "activations_sent", "windows_adopted", "focus_faked", "focus_blocked",
+             "frame_presents", "frame_captures", "frame_swap_chains")
 
 
 def dll_path() -> Path:
@@ -95,6 +141,8 @@ if sys.platform == "win32":
                                  wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR)
     _MapViewOfFile = _proto("MapViewOfFile", ctypes.c_void_p, wt.HANDLE, wt.DWORD, wt.DWORD,
                             wt.DWORD, ctypes.c_size_t)
+    _OpenFileMappingW = _proto("OpenFileMappingW", wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
+    _OpenEventW = _proto("OpenEventW", wt.HANDLE, wt.DWORD, wt.BOOL, wt.LPCWSTR)
     _UnmapViewOfFile = _proto("UnmapViewOfFile", wt.BOOL, ctypes.c_void_p)
     _CloseHandle = _proto("CloseHandle", wt.BOOL, wt.HANDLE)
     _VirtualAllocEx = _proto("VirtualAllocEx", ctypes.c_void_p, wt.HANDLE, ctypes.c_void_p,
@@ -141,7 +189,7 @@ def _check_allowed(path: str, allow) -> None:
 
 
 class Session:
-    """The virtual environment of one program: its settings and what was blocked."""
+    """The virtual environment of one program: its settings, what was blocked, and its frames."""
 
     def __init__(self, pid: int, mapping, view, flags: int):
         self.pid = pid
@@ -149,6 +197,13 @@ class Session:
         self._mapping = mapping
         self._view = view
         self._last: dict | None = None
+        self._event = None
+        self._pix = None            # (generation, mapping, view)
+
+    def _state(self) -> _State:
+        if not self._view:
+            raise VwinError("the session is closed")
+        return _State.from_address(self._view)
 
     def stats(self) -> dict:
         """Counters kept by the shim (the last known values once closed)."""
@@ -162,10 +217,91 @@ class Session:
         out["virtual_pointer"] = (st.virt_x, st.virt_y) if st.virt_set else None
         out["virtual_clip"] = ((st.clip_l, st.clip_t, st.clip_r, st.clip_b)
                                if st.clip_set else None)
+        if st.flags & FRAMES:
+            out["frames"] = {"hooked": bool(st.frames_state & _FR_HOOKED),
+                             "presenting": bool(st.frames_state & _FR_SEEN),
+                             "setup_error": st.frames_error, "capture_error": st.frame_capture_error,
+                             "capture_us": st.frame_capture_us,
+                             "size": (st.frame_width, st.frame_height) if st.frame_captures else None,
+                             "format": st.frame_format if st.frame_captures else None}
         self._last = out
         return dict(out)
 
+    def frame(self, timeout: float = 10.0, fresh: int = 2, alive=None) -> Frame:
+        """The next frame the program presents, copied before it reaches the screen.
+
+        Works while the window is hidden, covered or off-screen and while the display is off.
+        ``fresh`` frames are asked for one after another; with the default 2 the frame
+        returned was drawn entirely after this call started.  ``alive`` (a callable) is
+        asked while waiting, so a program that died is noticed before ``timeout``.
+        """
+        st = self._state()
+        if not st.flags & FRAMES:
+            raise VwinError("this session was started without vwin.FRAMES")
+        if not st.frames_state & _FR_HOOKED:
+            raise VwinError(f"frames are not available: setup error {st.frames_error:#010x}"
+                            if st.frames_state & _FR_READY else "frames are still being set up")
+        if self._event is None:
+            self._event = _OpenEventW(0x00100000, False, f"Local\\vwin-frame-{self.pid}") or 0
+        end = _now() + timeout
+        for _ in range(max(1, int(fresh))):
+            st.frame_request = (st.frame_request + 1) & 0x7FFFFFFF
+            want = st.frame_request
+            while st.frame_served != want:
+                left = end - _now()
+                if left <= 0:
+                    raise VwinError(self._why_no_frame(st, timeout))
+                if alive is not None and not alive():
+                    raise VwinError("the program ended while a frame was awaited")
+                if self._event:
+                    _WaitForSingleObject(self._event, int(min(left, 0.25) * 1000) + 1)
+                else:
+                    _sleep(0.002)
+        for _ in range(100):
+            seq = st.frame_seq
+            if seq & 1:
+                _sleep(0.001)
+                continue
+            w, h, stride, fmt, gen, number = (st.frame_width, st.frame_height, st.frame_stride,
+                                              st.frame_format, st.frame_gen, st.frame_number)
+            view = self._pixels(gen)
+            data = ctypes.string_at(view, stride * h)
+            if st.frame_seq == seq:
+                return Frame(w, h, stride, fmt, data, number)
+        raise VwinError("the frame kept changing while it was read")
+
+    def _why_no_frame(self, st, timeout) -> str:
+        if not st.frames_state & _FR_SEEN:
+            return f"no frame within {timeout:g} s: the program has not presented anything yet"
+        if st.frame_capture_error:
+            return f"no frame within {timeout:g} s: copying failed ({st.frame_capture_error:#010x})"
+        return f"no frame within {timeout:g} s ({st.frame_presents} presented so far)"
+
+    def _pixels(self, gen: int):
+        if self._pix and self._pix[0] == gen:
+            return self._pix[2]
+        self._close_pixels()
+        mapping = _OpenFileMappingW(0x0004, False, f"Local\\vwin-frame-{self.pid}-{gen}")
+        if not mapping:
+            raise _fail("cannot open the frame memory")
+        view = _MapViewOfFile(mapping, 0x0004, 0, 0, 0)
+        if not view:
+            _CloseHandle(mapping)
+            raise _fail("cannot map the frame memory")
+        self._pix = (gen, mapping, view)
+        return view
+
+    def _close_pixels(self) -> None:
+        if self._pix:
+            _UnmapViewOfFile(self._pix[2])
+            _CloseHandle(self._pix[1])
+            self._pix = None
+
     def close(self) -> None:
+        self._close_pixels()
+        if self._event:
+            _CloseHandle(self._event)
+        self._event = None
         if self._view:
             self.stats()
             _UnmapViewOfFile(self._view)
@@ -181,6 +317,35 @@ class Session:
         self.close()
 
 
+def _now() -> float:
+    return time.monotonic()
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def connect(pid: int) -> Session:
+    """The session of a program already running under vwin (started by any process), to read
+    its counters and frames.  Closing it leaves the program alone."""
+    if sys.platform != "win32":
+        raise VwinError("vwin only works on Windows")
+    mapping = _OpenFileMappingW(0x0006, False, f"Local\\vwin-{int(pid)}")
+    if not mapping:
+        raise _fail(f"process {pid} is not running under vwin")
+    view = _MapViewOfFile(mapping, 0x0006, 0, 0, ctypes.sizeof(_State))
+    if not view:
+        _CloseHandle(mapping)
+        raise _fail("cannot map the shared state")
+    st = _State.from_address(view)
+    if st.magic != _MAGIC or st.version != _VERSION:
+        version = st.version
+        _UnmapViewOfFile(view)
+        _CloseHandle(mapping)
+        raise VwinError(f"process {pid} runs another vwin version ({version}, this is {_VERSION})")
+    return Session(int(pid), mapping, view, st.flags)
+
+
 def attach(process_handle, *, allow, flags: int = DEFAULT, dll: str | os.PathLike | None = None,
            timeout: float = 15.0) -> Session:
     """Load the shim into a program that was created suspended and has not run yet.
@@ -193,7 +358,7 @@ def attach(process_handle, *, allow, flags: int = DEFAULT, dll: str | os.PathLik
         raise VwinError("vwin only works on Windows")
     if ctypes.sizeof(ctypes.c_void_p) != 8:
         raise VwinError("vwin needs 64-bit Python")
-    if not flags & (POINTER | KEEP_ACTIVE | FOCUS):
+    if not flags & (POINTER | KEEP_ACTIVE | FOCUS | FRAMES):
         raise VwinError("no flags given")
     handle = wt.HANDLE(int(process_handle))
     _check_allowed(_image_name(handle), allow)
@@ -237,6 +402,16 @@ def attach(process_handle, *, allow, flags: int = DEFAULT, dll: str | os.PathLik
             raise VwinError("the shim loaded but did not install (wrong DLL build?)")
         if st.hooks_failed:
             raise VwinError(f"{st.hooks_failed} hooks could not be installed")
+        if flags & FRAMES:
+            # Set up on a thread of the program's own; wait for it while the program is still
+            # suspended, so no swap chain can be made before Present is hooked.
+            end = _now() + timeout
+            while not st.frames_state & _FR_READY:
+                if _now() > end:
+                    raise VwinError("the frame hook did not finish setting up in time")
+                _sleep(0.005)
+            if st.frames_error:
+                raise VwinError(f"the frame hook could not be set up ({st.frames_error:#010x})")
     except Exception:
         session.close()
         raise

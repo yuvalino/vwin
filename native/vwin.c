@@ -14,6 +14,9 @@
  *                   mouse?" is answered with the process's own window, and
  *                   its attempts to take the real focus, foreground or mouse
  *                   capture succeed only virtually.
+ * VWIN_FRAMES       every frame the program presents through DXGI can be
+ *                   copied to shared memory on request (frames.c), so its
+ *                   pictures can be read even while the display is off.
  *
  * Every hooked function is replaced outright (the original is never called),
  * so no trampolines and no disassembler are needed.
@@ -26,41 +29,12 @@
 #include <windows.h>
 #include <stdint.h>
 
-#define VWIN_MAGIC        0x4E495756u /* "VWIN" */
-#define VWIN_VERSION      2u
-
-#define VWIN_POINTER      0x1u
-#define VWIN_KEEP_ACTIVE  0x2u
-#define VWIN_FOCUS        0x4u
-
-/* Shared with the launcher.  Fixed layout: only 32- and 64-bit integers. */
-typedef struct VwinState {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t flags;               /* written by the launcher before load */
-    uint32_t loaded;              /* set to 1 by the DLL once hooks are in */
-    int32_t  hooks_installed;
-    int32_t  hooks_failed;
-    int32_t  set_pos_blocked;     /* pointer moves swallowed */
-    int32_t  clip_blocked;        /* pointer confinements swallowed */
-    int32_t  get_pos_faked;       /* pointer reads answered virtually */
-    int32_t  show_cursor_blocked; /* show/hide/restyle cursor calls swallowed */
-    int32_t  deactivations_swallowed;
-    int32_t  activations_sent;
-    int32_t  windows_adopted;
-    int32_t  focus_faked;         /* focus questions answered virtually */
-    int32_t  focus_blocked;       /* take-focus/foreground/capture calls swallowed */
-    int32_t  virt_set;            /* 1 once the process has set its pointer */
-    int32_t  virt_x, virt_y;
-    int32_t  clip_set;            /* 1 while the process believes it is confined */
-    int32_t  clip_l, clip_t, clip_r, clip_b;
-    uint64_t main_hwnd;
-} VwinState;
+#include "vwin.h"
 
 typedef BOOL (WINAPI *GetCursorInfoFn)(CURSORINFO *);
 
 static VwinState  g_local;        /* used when the mapping is missing */
-static VwinState *g = &g_local;
+VwinState *g = &g_local;
 static HANDLE     g_map;
 static LONG       g_cursor_count; /* virtual ShowCursor display count */
 static HCURSOR    g_cursor;       /* virtual SetCursor value */
@@ -452,6 +426,7 @@ static void install(void)
         HANDLE t = CreateThread(NULL, 0, watcher, NULL, 0, NULL);
         if (t) CloseHandle(t);
     }
+    if (g->flags & VWIN_FRAMES) frames_install();
     g->loaded = 1;
 }
 
