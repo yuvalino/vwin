@@ -28,7 +28,7 @@ from pathlib import Path
 
 __all__ = ["POINTER", "KEEP_ACTIVE", "FOCUS", "FRAMES", "DEFAULT", "VwinError", "Session", "Process",
            "Frame", "attach", "connect", "launch", "dll_path"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 POINTER = 0x1       #: the program cannot move, confine or hide the real pointer
 KEEP_ACTIVE = 0x2   #: its windows are told they are active and never told otherwise

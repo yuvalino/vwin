@@ -18,8 +18,9 @@
  *                   copied to shared memory on request (frames.c), so its
  *                   pictures can be read even while the display is off.
  *
- * Every hooked function is replaced outright (the original is never called),
- * so no trampolines and no disassembler are needed.
+ * Most hooked functions are replaced outright.  The few that still need the
+ * original are system-call stubs, and call a private copy of the stub, so no
+ * trampolines and no disassembler are needed.
  *
  * The set of functions and window messages covered, and several edge cases
  * (marked "ProtoInput:" below), follow ProtoInput by Ilyaki.
@@ -232,6 +233,90 @@ static void WINAPI my_SwitchToThisWindow(HWND hwnd, BOOL alt_tab)
     COUNT(focus_blocked);
 }
 
+/* ---- opening windows without taking the foreground ---------------------- */
+
+/* Showing or raising a window also activates it, and Windows may then make it
+ * the real foreground window.  The user's window loses the mouse capture at
+ * that moment, which ends a drag, and handing the foreground back later does
+ * not restore it.  So these calls go through in their "do not activate" form.
+ * (Refusing the activation in a CBT hook is not enough: Windows has already
+ * taken the foreground away from the user's window by then.) */
+
+typedef BOOL (WINAPI *ShowWindowFn)(HWND, int);
+typedef BOOL (WINAPI *SetWindowPosFn)(HWND, HWND, int, int, int, int, UINT);
+typedef uintptr_t A;
+typedef HWND (WINAPI *CreateWindowFn)(A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A, A);
+
+static ShowWindowFn   g_real_show, g_real_show_async;
+static SetWindowPosFn g_real_set_pos;
+static CreateWindowFn g_real_create;
+static volatile LONG  g_shown;      /* a main window has been shown */
+
+static BOOL is_child(HWND hwnd)
+{
+    return (GetWindowLongPtrA(hwnd, GWL_STYLE) & WS_CHILD) != 0;
+}
+
+static int quiet_show(HWND hwnd, int cmd)
+{
+    if (is_child(hwnd)) return cmd;
+    /* Windows replaces the first of these by what the launcher asked for. */
+    if (cmd == SW_SHOWDEFAULT || ((cmd == SW_SHOW || cmd == SW_SHOWNORMAL)
+            && !(GetWindowLongPtrA(hwnd, GWL_STYLE) & WS_POPUP)
+            && !InterlockedExchange(&g_shown, 1))) {
+        STARTUPINFOA si;
+        GetStartupInfoA(&si);
+        if (si.dwFlags & STARTF_USESHOWWINDOW) cmd = si.wShowWindow;
+        if (cmd == SW_SHOWDEFAULT) cmd = SW_SHOWNORMAL;
+    }
+    switch (cmd) {
+    case SW_SHOW:          cmd = SW_SHOWNA; break;
+    case SW_SHOWNORMAL:
+    case SW_RESTORE:       cmd = SW_SHOWNOACTIVATE; break;
+    case SW_SHOWMINIMIZED:
+    case SW_MINIMIZE:      cmd = SW_SHOWMINNOACTIVE; break;
+    default:               return cmd;
+    }
+    COUNT(focus_blocked);
+    return cmd;
+}
+
+static BOOL WINAPI my_ShowWindow(HWND hwnd, int cmd)
+{
+    return g_real_show(hwnd, quiet_show(hwnd, cmd));
+}
+
+static BOOL WINAPI my_ShowWindowAsync(HWND hwnd, int cmd)
+{
+    return g_real_show_async(hwnd, quiet_show(hwnd, cmd));
+}
+
+/* BringWindowToTop ends up here too. */
+static BOOL WINAPI my_SetWindowPos(HWND hwnd, HWND after, int x, int y, int w, int h, UINT flags)
+{
+    if (!(flags & SWP_NOACTIVATE) && !is_child(hwnd)) {
+        flags |= SWP_NOACTIVATE;
+        COUNT(focus_blocked);
+    }
+    return g_real_set_pos(hwnd, after, x, y, w, h, flags);
+}
+
+/* The system call behind CreateWindowEx and the dialog functions.  Its fifth
+ * argument is the style.  How many follow depends on the Windows version, so
+ * more than enough are passed on. */
+static HWND WINAPI my_CreateWindow(A a, A b, A c, A d, A style, A f, A e7, A h, A i, A j,
+                                   A k, A l, A m, A n, A o, A p, A q, A r, A s, A t)
+{
+    BOOL quiet = (style & WS_VISIBLE) && !(style & WS_CHILD);
+    HWND hwnd = g_real_create(a, b, c, d, quiet ? style & ~(A)WS_VISIBLE : style,
+                              f, e7, h, i, j, k, l, m, n, o, p, q, r, s, t);
+    if (hwnd && quiet) {
+        COUNT(focus_blocked);
+        g_real_show(hwnd, SW_SHOWNA);
+    }
+    return hwnd;
+}
+
 /* ---- staying active ---------------------------------------------------- */
 
 static LRESULT CALLBACK my_WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -362,6 +447,26 @@ static void patch(const char *module, const char *name, uintptr_t replacement)
 
 #define PATCH(module, name, fn) patch(module, name, (uintptr_t)(fn))
 
+/* A private copy of a win32u system-call stub, which keeps working after the
+ * original is replaced.  The stub is position independent ("mov r10,rcx; mov
+ * eax,<number>; ...; syscall; ret").  NULL if it does not look like that: the
+ * function is then left alone. */
+static void *copy_stub(const char *name)
+{
+    HMODULE win32u = GetModuleHandleA("win32u.dll");
+    uint8_t *stub = win32u ? (uint8_t *)GetProcAddress(win32u, name) : NULL;
+    uint8_t *copy;
+    DWORD old;
+
+    if (!stub || stub[0] != 0x4C || stub[1] != 0x8B || stub[2] != 0xD1 || stub[3] != 0xB8) return NULL;
+    copy = (uint8_t *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!copy) return NULL;
+    memcpy(copy, stub, 32);
+    VirtualProtect(copy, 64, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), copy, 32);
+    return copy;
+}
+
 static void install(void)
 {
     char name[64];
@@ -377,24 +482,9 @@ static void install(void)
     if (g->flags & VWIN_POINTER) {
         /* GetCursorInfo is a second way to read the position, and we need the
          * real one ourselves.  On current Windows user32's function is a jump
-         * to a system-call stub in win32u.  That stub is position independent
-         * ("mov r10,rcx; mov eax,<number>; ...; syscall; ret"), so a private
-         * copy of it keeps working after the original is replaced.  If the
-         * stub does not look like that, GetCursorInfo is left alone. */
-        HMODULE win32u = GetModuleHandleA("win32u.dll");
-        uint8_t *stub = win32u ? (uint8_t *)GetProcAddress(win32u, "NtUserGetCursorInfo") : NULL;
-        if (stub && stub[0] == 0x4C && stub[1] == 0x8B && stub[2] == 0xD1 && stub[3] == 0xB8) {
-            uint8_t *copy = (uint8_t *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE,
-                                                    PAGE_EXECUTE_READWRITE);
-            if (copy) {
-                DWORD old;
-                memcpy(copy, stub, 32);
-                VirtualProtect(copy, 64, PAGE_EXECUTE_READ, &old);
-                FlushInstructionCache(GetCurrentProcess(), copy, 32);
-                g_real_cursor_info = (GetCursorInfoFn)(uintptr_t)copy;
-                PATCH("user32.dll", "GetCursorInfo", my_GetCursorInfo);
-            }
-        }
+         * to the system-call stub. */
+        g_real_cursor_info = (GetCursorInfoFn)copy_stub("NtUserGetCursorInfo");
+        if (g_real_cursor_info) PATCH("user32.dll", "GetCursorInfo", my_GetCursorInfo);
         PATCH("user32.dll", "SetCursorPos", my_SetCursorPos);
         PATCH("user32.dll", "SetPhysicalCursorPos", my_SetCursorPos);
         PATCH("user32.dll", "GetCursorPos", my_GetCursorPos);
@@ -420,6 +510,17 @@ static void install(void)
         PATCH("user32.dll", "SetActiveWindow", my_SetActiveWindow);
         PATCH("user32.dll", "SetForegroundWindow", my_SetForegroundWindow);
         PATCH("user32.dll", "SwitchToThisWindow", my_SwitchToThisWindow);
+        /* user32's own dialog code calls these directly. */
+        PATCH("win32u.dll", "NtUserSetFocus", my_SetFocus);
+        PATCH("win32u.dll", "NtUserSetActiveWindow", my_SetActiveWindow);
+        g_real_show = (ShowWindowFn)copy_stub("NtUserShowWindow");
+        g_real_show_async = (ShowWindowFn)copy_stub("NtUserShowWindowAsync");
+        g_real_set_pos = (SetWindowPosFn)copy_stub("NtUserSetWindowPos");
+        g_real_create = (CreateWindowFn)copy_stub("NtUserCreateWindowEx");
+        if (g_real_show) PATCH("win32u.dll", "NtUserShowWindow", my_ShowWindow);
+        if (g_real_show_async) PATCH("win32u.dll", "NtUserShowWindowAsync", my_ShowWindowAsync);
+        if (g_real_set_pos) PATCH("win32u.dll", "NtUserSetWindowPos", my_SetWindowPos);
+        if (g_real_create && g_real_show) PATCH("win32u.dll", "NtUserCreateWindowEx", my_CreateWindow);
     }
     if (g->flags & (VWIN_KEEP_ACTIVE | VWIN_FOCUS)) {
         HANDLE t = CreateThread(NULL, 0, watcher, NULL, 0, NULL);

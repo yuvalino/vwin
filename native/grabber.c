@@ -49,7 +49,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 int main(int argc, char **argv)
 {
     WNDCLASSA wc = {0};
-    HWND hwnd;
+    HWND hwnd, splash = NULL;
     MSG msg;
     DWORD start, run_ms;
     int flags;
@@ -67,10 +67,29 @@ int main(int argc, char **argv)
     wc.hInstance = GetModuleHandleA(NULL);
     wc.lpszClassName = "vwin-grabber";
     RegisterClassA(&wc);
-    hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, "grabber",
+    /* With the focus shimmed, open the windows the way a game does: a splash that is
+     * created visible, then the main window, each one shown and raised normally. */
+    if (flags & F_FOCUS) {
+        splash = CreateWindowExA(WS_EX_TOOLWINDOW, wc.lpszClassName, "splash", WS_POPUP | WS_VISIBLE,
+                                 -32000, -32000, 32, 32, NULL, NULL, wc.hInstance, NULL);
+        if (!splash || !IsWindowVisible(splash)) return 6;
+        Sleep(50);
+    }
+    hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | (splash ? 0 : WS_EX_NOACTIVATE), wc.lpszClassName, "grabber",
                            WS_POPUP, -32000, -32000, 320, 240, NULL, NULL, wc.hInstance, NULL);
     if (!hwnd) return 4;
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    ShowWindow(hwnd, splash ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (splash) {
+        Sleep(50);
+        BringWindowToTop(hwnd);
+        Sleep(50);
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        Sleep(50);
+        ShowWindow(hwnd, SW_MINIMIZE);
+        ShowWindow(hwnd, SW_RESTORE);
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return 7;
+        DestroyWindow(splash);
+    }
 
     start = GetTickCount();
     while (GetTickCount() - start < run_ms) {

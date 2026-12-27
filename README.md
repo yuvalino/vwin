@@ -36,7 +36,8 @@ never hear otherwise, including "active but minimized".
 
 **A virtual focus.** "Who has the focus, who is in front, who has the mouse?" is answered
 with the program's own window. Its attempts to take the real focus, the foreground or the
-mouse capture succeed only virtually.
+mouse capture succeed only virtually. Its windows open without being activated, so a drag you
+are in the middle of is not cut off when the program starts.
 
 **Its frames, without the screen.** Every frame a Direct3D 11 program presents can be
 copied out before it reaches the screen, so you can read its pictures while its window is
@@ -101,8 +102,9 @@ hooks are in place before the program runs a single instruction. If the DLL cann
 loaded, or any hook fails to install, the program is killed without ever having run.
 
 Inside the process the DLL replaces a small set of `user32` functions outright and
-subclasses the program's top-level windows. Every replaced function is self-contained (the
-original is never called), so there are no trampolines and no disassembler. Counters live
+subclasses the program's top-level windows. Most replaced functions are self-contained. The few
+that still need the original call a private copy of its system-call stub, so there are no
+trampolines and no disassembler. Counters live
 in shared memory, which is what `stats()` reads.
 
 With `vwin.FRAMES`, a worker thread in the process makes a throwaway Direct3D 11 swap chain
@@ -117,7 +119,7 @@ Nothing on disk is changed and nothing outlives the process.
 
 ## What's inside
 
-- **`native/vwin.c`** - the DLL: about 400 lines of C, no dependencies.
+- **`native/vwin.c`** - the DLL: about 500 lines of C, no dependencies.
 - **`native/frames.c`** - the frame copy (`vwin.FRAMES`), about 300 lines of C.
 - **`src/vwin/`** - the Python launcher (`launch`, `attach`, `connect`, `stats`, `frame`),
   pure `ctypes`.
@@ -136,8 +138,8 @@ Nothing on disk is changed and nothing outlives the process.
 ## Not covered
 
 - Raw input and DirectInput registration: they only bite while a window is really in front.
-- A window that Windows itself brings to the front when it is first shown. Open it without
-  activation (`show=4`, the default) or keep it off-screen.
+- A window that is shown maximized, or moved with `DeferWindowPos`: Windows may still bring it
+  to the front.
 - The pointer position stored inside window messages.
 - Frames of programs that draw with Direct3D 9 or 12, OpenGL or Vulkan: only Direct3D 11
   swap chains are copied, and only frames in 8-bit RGBA or BGRA convert with `rgb()`.

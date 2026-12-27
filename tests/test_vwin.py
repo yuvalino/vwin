@@ -43,7 +43,7 @@ def run(tmp_path, flags, ms=800):
         while proc.poll() is None and time.monotonic() < deadline:
             assert foreground_pid() != proc.pid, "the program took the real foreground"
             assert real_clip() == clip_before, "the real pointer was confined"
-            time.sleep(0.02)
+            time.sleep(0.001)
         code = proc.poll()
         stats = proc.stats()
     assert code == 0, f"grabber exited with {code}"
@@ -102,7 +102,7 @@ def test_focus_is_virtual(tmp_path):
     assert report["fg_is_me"] > report["fg_asked"] * 0.8
     assert report["capture_ok"] == 1 and report["focus_ok"] == 1
     assert stats["focus_faked"] >= report["fg_is_me"]
-    assert stats["focus_blocked"] >= 5
+    assert stats["focus_blocked"] >= 11                 # 5 focus calls, 6 ways of showing a window
 
 
 @needs_build
